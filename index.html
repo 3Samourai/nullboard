@@ -1727,6 +1727,15 @@
 				</div>
 			</div>
 
+			<div class=file>
+				<div class=opt>Chrome file backup</div>
+				<div class=etc>
+					<span>File</span> <input class=filename disabled placeholder="No file selected"><br>
+					<a href=# class=select-file>Select file...</a><br>
+					<p class=status><span>Status</span> <input disabled></p>
+				</div>
+			</div>
+
 			<div class=save><a href=# class=check>Check...</a> <a href=# class=ok>Save</a></div>
 		</div>
 	</tt>
@@ -1784,7 +1793,8 @@
 	const default_backup_agents =
 	[
 		{ base: 'http://127.0.0.1:10001', auth: '' }, // local agent
-		{ base: '', auth: '' }                        // remote agent
+		{ base: '', auth: '' },                       // remote agent
+		{ fileName: '', hasHandle: false }            // Chrome file backup
 	];
 
 	//
@@ -2138,9 +2148,10 @@
 
 			var agents = conf.backups.agents;
 
-			if (agents.length != 2 ||
+			if (agents.length != 3 ||
 			    agents[0].type != simp || agents[0].conf.base != 'http://127.0.0.1:10001' ||
-			    agents[1].type != simp)
+			    agents[1].type != simp ||
+		    agents[2].type != (new FileSystemBackup).type)
 			{
 				const def = default_backup_agents;
 
@@ -2162,6 +2173,14 @@
 					id      : simp + '-' + (conf.backups.nextId++),
 					enabled : def[1].base && def[1].auth,
 					conf    : def[1],
+				})
+
+				conf.backups.agents.push({
+					// Chrome file
+					type    : (new FileSystemBackup).type,
+					id      : (new FileSystemBackup).type + '-' + (conf.backups.nextId++),
+					enabled : def[2] && def[2].hasHandle,
+					conf    : def[2] || { fileName: '', hasHandle: false },
 				})
 
 				this.saveConfig();
@@ -2624,6 +2643,350 @@
 			var text = xhr.responseText || (code ? `Response code ${code}` : 'Offline or CORS-blocked');
 
 			this.lastXhr = { text: text, code: code };
+
+			if (req.cb) req.cb.call(this, ok);
+
+			if (! this.queue.length)
+			{
+				this.setStatus(ok ? 'ready' : 'error', this.lastOp);
+				return;
+			}
+
+			this.status = 'pre-busy';
+			this.runQueue();
+		}
+
+		setStatus(status, op)
+		{
+			if (status == 'busy' && this.status == 'busy')
+				throw `Backup agent ${this.id} is already busy!`;
+
+			console.log( `Backup agent '${this.id}' status: '${this.status}' -> '${status}'` );
+
+			this.status = status;
+			this.lastOp = op;
+			this.onStatusChange(this);
+		}
+	}
+
+	class FileSystemBackup extends BackupStorage
+	{
+		constructor(id, conf, onStatusChange)
+		{
+			super(id, null, onStatusChange);
+
+			this.type = 'fsys';
+			this.conf = { fileName: '', hasHandle: false }
+			this.conf = Object.assign(this.conf, conf);
+			this.fileHandle = null;
+		}
+
+		async getFileHandle()
+		{
+			// If we already have a handle in memory, return it
+			if (this.fileHandle)
+				return this.fileHandle;
+
+			// Try to get handle from IndexedDB
+			if (this.conf.hasHandle)
+			{
+				try
+				{
+					const db = await this.openDB();
+					const tx = db.transaction('fileHandles', 'readonly');
+					const store = tx.objectStore('fileHandles');
+					const request = store.get(this.id);
+
+					return new Promise((resolve, reject) => {
+						request.onsuccess = () => {
+							this.fileHandle = request.result;
+							resolve(this.fileHandle);
+						};
+						request.onerror = () => reject(request.error);
+					});
+				}
+				catch (e)
+				{
+					console.log('Failed to retrieve file handle from IndexedDB:', e);
+					this.conf.hasHandle = false;
+				}
+			}
+
+			return null;
+		}
+
+		async saveFileHandle(handle)
+		{
+			this.fileHandle = handle;
+
+			try
+			{
+				const db = await this.openDB();
+				const tx = db.transaction('fileHandles', 'readwrite');
+				const store = tx.objectStore('fileHandles');
+				store.put(handle, this.id);
+
+				return new Promise((resolve, reject) => {
+					tx.oncomplete = () => resolve();
+					tx.onerror = () => reject(tx.error);
+				});
+			}
+			catch (e)
+			{
+				console.log('Failed to save file handle to IndexedDB:', e);
+				throw e;
+			}
+		}
+
+		async openDB()
+		{
+			return new Promise((resolve, reject) => {
+				const request = indexedDB.open('NullboardFileHandles', 1);
+
+				request.onerror = () => reject(request.error);
+				request.onsuccess = () => resolve(request.result);
+
+				request.onupgradeneeded = (event) => {
+					const db = event.target.result;
+					if (!db.objectStoreNames.contains('fileHandles'))
+					{
+						db.createObjectStore('fileHandles');
+					}
+				};
+			});
+		}
+
+		async pickFile()
+		{
+			if (!window.showSaveFilePicker)
+			{
+				throw new Error('File System Access API not supported');
+			}
+
+			try
+			{
+				const handle = await window.showSaveFilePicker({
+					suggestedName: 'nullboard-backup.nbx',
+					types: [{
+						description: 'Nullboard Backup',
+						accept: { 'application/json': ['.nbx', '.json'] }
+					}]
+				});
+
+				await this.saveFileHandle(handle);
+				this.conf.hasHandle = true;
+				this.conf.fileName = handle.name;
+
+				return true;
+			}
+			catch (e)
+			{
+				if (e.name !== 'AbortError')
+				{
+					console.log('Error picking file:', e);
+				}
+				return false;
+			}
+		}
+
+		checkStatus(cb)
+		{
+			this.queue.push({
+				what : 'checkStatus',
+				cb   : cb,
+				args : {}
+			});
+
+			this.runQueue();
+		}
+
+		saveConfig(conf, cb)
+		{
+			this.queue.push({
+				what : 'saveConfig',
+				cb   : cb,
+				args : { conf: conf }
+			});
+
+			this.runQueue();
+		}
+
+		saveBoard(id, data, meta, cb)
+		{
+			this.queue.push({
+				what : 'saveBoard',
+				cb   : cb,
+				args : { id: id, data: data, meta: meta }
+			});
+
+			this.runQueue();
+		}
+
+		nukeBoard(id, cb)
+		{
+			this.queue.push({
+				what : 'nukeBoard',
+				cb   : cb,
+				args : { id: id }
+			});
+
+			this.runQueue();
+		}
+
+		/*
+		 *	private
+		 */
+		runQueue()
+		{
+			var self = this;
+
+			if (! this.queue.length)
+				return;
+
+			if (this.status == 'busy')
+				return;
+
+			var req = this.queue.shift();
+
+			this.setStatus('busy', req.what);
+
+			// Run the async operation
+			this.processRequest(req)
+				.then(function(result) { self.onRequestDone(req, true); })
+				.catch(function(error) {
+					console.log('FileSystemBackup error:', error);
+					self.lastXhr = { text: error.message || 'Unknown error', code: 0 };
+					self.onRequestDone(req, false);
+				});
+		}
+
+		async processRequest(req)
+		{
+			if (req.what === 'checkStatus')
+			{
+				// Just verify we have the File System Access API
+				if (!window.showSaveFilePicker)
+				{
+					throw new Error('File System Access API not supported');
+				}
+
+				// Try to get handle if we should have one
+				if (this.conf.hasHandle)
+				{
+					const handle = await this.getFileHandle();
+					if (!handle)
+					{
+						throw new Error('No file selected');
+					}
+				}
+
+				return true;
+			}
+
+			// For all other operations, we need a file handle
+			const handle = await this.getFileHandle();
+			if (!handle)
+			{
+				throw new Error('No file selected. Please configure the backup location.');
+			}
+
+			// Request permission if needed
+			const permission = await handle.queryPermission({ mode: 'readwrite' });
+			if (permission !== 'granted')
+			{
+				const newPermission = await handle.requestPermission({ mode: 'readwrite' });
+				if (newPermission !== 'granted')
+				{
+					throw new Error('Permission denied to write to file');
+				}
+			}
+
+			// Build the backup data structure
+			let backupData = {};
+
+			if (req.what === 'saveConfig')
+			{
+				backupData.config = req.args.conf;
+			}
+			else if (req.what === 'saveBoard')
+			{
+				backupData.boards = backupData.boards || {};
+				backupData.boards[req.args.id] = {
+					data: req.args.data,
+					meta: req.args.meta
+				};
+			}
+			else if (req.what === 'nukeBoard')
+			{
+				// Read existing file to remove the board
+				const file = await handle.getFile();
+				const text = await file.text();
+
+				if (text)
+				{
+					try
+					{
+						backupData = JSON.parse(text);
+						if (backupData.boards && backupData.boards[req.args.id])
+						{
+							delete backupData.boards[req.args.id];
+						}
+					}
+					catch (e)
+					{
+						// If file is corrupted, start fresh
+						backupData = {};
+					}
+				}
+			}
+
+			// For saveBoard and saveConfig, merge with existing data
+			if (req.what === 'saveBoard' || req.what === 'saveConfig')
+			{
+				try
+				{
+					const file = await handle.getFile();
+					const text = await file.text();
+
+					if (text)
+					{
+						const existing = JSON.parse(text);
+
+						if (req.what === 'saveConfig')
+						{
+							backupData = existing;
+							backupData.config = req.args.conf;
+						}
+						else
+						{
+							backupData = existing;
+							backupData.boards = backupData.boards || {};
+							backupData.boards[req.args.id] = {
+								data: req.args.data,
+								meta: req.args.meta
+							};
+						}
+					}
+				}
+				catch (e)
+				{
+					// If file doesn't exist or is empty, use our initial backupData
+					console.log('Creating new backup file or file is empty');
+				}
+			}
+
+			// Write the data
+			const writable = await handle.createWritable();
+			await writable.write(JSON.stringify(backupData, null, 2));
+			await writable.close();
+
+			this.lastXhr = { text: 'Success', code: 200 };
+			return true;
+		}
+
+		onRequestDone(req, ok)
+		{
+			console.log( `Backup agent '${this.id}', ${this.lastOp}() -> ${ok ? 'ok' : 'failed'}` );
 
 			if (req.cb) req.cb.call(this, ok);
 
@@ -3695,15 +4058,18 @@
 		var conf = NB.storage.getConfig();
 		var loc  = conf.backups.agents[0];
 		var rem  = conf.backups.agents[1];
+		var file = conf.backups.agents[2];
 
 		var $div = $('.overlay .backup-conf');
 		var $loc = $div.find('.loc');
 		var $rem = $div.find('.rem');
+		var $file = $div.find('.file');
 
 		var ret =
 		{
 			loc: jsonClone(loc),
-			rem: jsonClone(rem)
+			rem: jsonClone(rem),
+			file: jsonClone(file)
 		};
 
 		ret.loc.enabled   = ! $loc.hasClass('off');
@@ -3712,6 +4078,8 @@
 		ret.rem.enabled   = ! $rem.hasClass('off');
 		ret.rem.conf.base = $rem.find('.base').val();
 		ret.rem.conf.auth = $rem.find('.auth').val();
+
+		ret.file.enabled = ! $file.hasClass('off');
 
 		//
 		if (ret.loc.enabled && ! ret.loc.conf.auth)
@@ -3771,7 +4139,7 @@
 	{
 		var conf = NB.storage.getConfig();
 
-		if (conf.backups.agents.length != 2)
+		if (conf.backups.agents.length != 3)
 			throw 'Invalid conf.backups.agents[]'; // as per fixupConfig()
 
 		//
@@ -3780,10 +4148,13 @@
 
 		var $loc = $div.find('.loc');
 		var $rem = $div.find('.rem');
+		var $file = $div.find('.file');
 
 		var typ = (new SimpleBackup).type;
+		var fsysTyp = (new FileSystemBackup).type;
 		var loc = conf.backups.agents[0];
 		var rem = conf.backups.agents[1];
+		var file = conf.backups.agents[2];
 
 		div.checking = 0;
 
@@ -3791,11 +4162,13 @@
 		$loc.find('.auth').val( loc.conf.auth );
 		$rem.find('.auth').val( rem.conf.auth );
 		$rem.find('.base').val( rem.conf.base );
+		$file.find('.filename').val( file.conf.fileName || 'No file selected' );
 
 		setBackupConfigUi($loc, loc);
 		setBackupConfigUi($rem, rem);
+		setBackupConfigUi($file, file);
 
-		if (! loc.enabled && ! rem.enabled)
+		if (! loc.enabled && ! rem.enabled && ! file.enabled)
 			$div.addClass('off');
 
 		//
@@ -3826,7 +4199,7 @@
 				.slideUp('fast')
 				.queue(function(){
 					$opt.addClass('off');
-					if ($loc.hasClass('off') && $rem.hasClass('off'))
+					if ($loc.hasClass('off') && $rem.hasClass('off')&& $rem.hasClass('off') $rem.hasClass('off') && $file.hasClass('off'))
 						$div.addClass('off');
 					$(this).css({ opacity: '' }).dequeue();
 				})
@@ -3834,6 +4207,17 @@
 
 			return false;
 		});
+
+	$file.find('.select-file').click(function(){
+		var agent = new FileSystemBackup(file.id, file.conf, function(){});
+		agent.pickFile().then(function(success){
+			if (success) {
+				$file.find('.filename').val(agent.conf.fileName);
+				file.conf = agent.conf;
+			}
+		});
+		return false;
+	});
 
 		$div.find('.check').click(function(){
 
@@ -3856,6 +4240,12 @@
 				checkBackupConfig(foo.rem, $rem, function(){ div.checking--; });
 			}
 
+			if (foo.file.enabled)
+			{
+				div.checking++;
+				checkBackupConfig(foo.file, $file, function(){ div.checking--; });
+			}
+
 			return false;
 		});
 
@@ -3871,8 +4261,12 @@
 			if (foo.rem.enabled && ! rem.enabled)
 				foo.rem.id = typ + '-' + (conf.backups.nextId++);
 
+			if (foo.file.enabled && ! file.enabled)
+				foo.file.id = fsysTyp + '-' + (conf.backups.nextId++);
+
 			conf.backups.agents[0] = foo.loc;
 			conf.backups.agents[1] = foo.rem;
+			conf.backups.agents[2] = foo.file;
 
 			NB.storage.initBackups(onBackupStatusChange);
 			NB.storage.saveConfig();
@@ -5213,6 +5607,7 @@
 	 */
 	NB.backupTypes = new Map();
 	NB.backupTypes.set( (new SimpleBackup).type, SimpleBackup );
+	NB.backupTypes.set( (new FileSystemBackup).type, FileSystemBackup );
 
 	NB.storage.initBackups(onBackupStatusChange);
 
